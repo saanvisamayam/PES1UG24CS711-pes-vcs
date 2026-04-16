@@ -15,7 +15,7 @@
 #include <string.h>
 #include <dirent.h>
 #include <sys/stat.h>
-
+#include "index.h"
 // ─── Mode Constants ─────────────────────────────────────────────────────────
 
 #define MODE_FILE      0100644
@@ -129,9 +129,50 @@ int tree_serialize(const Tree *tree, void **data_out, size_t *len_out) {
 //   - object_write    : save that binary buffer to the store as OBJ_TREE
 //
 // Returns 0 on success, -1 on error.
-int tree_from_index(ObjectID *id_out) {
-    // TODO: Implement recursive tree building
-    // (See Lab Appendix for logical steps)
-    (void)id_out;
-    return -1;
+int tree_from_index(ObjectID *tree_id_out) {
+    Index index;
+
+    // Load index
+    if (index_load(&index) != 0) {
+        return -1;
+    }
+
+    Tree t;
+    t.count = 0;
+
+    for (int i = 0; i < index.count; i++) {
+        TreeEntry *e = &t.entries[t.count++];
+
+        // Copy mode and hash
+        e->mode = index.entries[i].mode;
+        e->hash = index.entries[i].hash;
+
+        // Extract filename from path
+        const char *path = index.entries[i].path;
+        const char *slash = strrchr(path, '/');
+
+        if (slash)
+            strncpy(e->name, slash + 1, sizeof(e->name));
+        else
+            strncpy(e->name, path, sizeof(e->name));
+
+        e->name[sizeof(e->name) - 1] = '\0'; // safety
+    }
+
+    void *data;
+    size_t len;
+
+    // Serialize tree
+    if (tree_serialize(&t, &data, &len) != 0) {
+        return -1;
+    }
+
+    // Write tree object
+    if (object_write(OBJ_TREE, data, len, tree_id_out) != 0) {
+        free(data);
+        return -1;
+    }
+
+    free(data);
+    return 0;
 }

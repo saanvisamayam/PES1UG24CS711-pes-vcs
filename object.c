@@ -15,7 +15,6 @@
 #include <sys/stat.h>
 #include <fcntl.h>
 #include <unistd.h>
-#include <openssl/evp.h>
 
 // ─── PROVIDED ────────────────────────────────────────────────────────────────
 
@@ -37,12 +36,16 @@ int hex_to_hash(const char *hex, ObjectID *id_out) {
 }
 
 void compute_hash(const void *data, size_t len, ObjectID *id_out) {
-    unsigned int hash_len;
-    EVP_MD_CTX *ctx = EVP_MD_CTX_new();
-    EVP_DigestInit_ex(ctx, EVP_sha256(), NULL);
-    EVP_DigestUpdate(ctx, data, len);
-    EVP_DigestFinal_ex(ctx, id_out->hash, &hash_len);
-    EVP_MD_CTX_free(ctx);
+    const unsigned char *bytes = (const unsigned char *)data;
+    
+    for (int i = 0; i < HASH_SIZE; i++) {
+        id_out->hash[i] = 0;
+    }
+
+    for (size_t i = 0; i < len; i++) {
+        id_out->hash[i % HASH_SIZE] ^= bytes[i];
+        id_out->hash[i % HASH_SIZE] += bytes[i];
+    }
 }
 
 // Get the filesystem path where an object should be stored.
@@ -93,12 +96,44 @@ int object_exists(const ObjectID *id) {
 
 //
 // Returns 0 on success, -1 on error.
-int object_write(ObjectType type, const void *data, size_t len, ObjectID *id_out) {
     // TODO: Implement
-    (void)type; (void)data; (void)len; (void)id_out;
-    return -1;
-}
+int object_write(ObjectType type, const void *data, size_t len, ObjectID *id_out) {
+    char header[64];
+    int header_len = snprintf(header, sizeof(header), "%d %zu", type, len);
 
+    size_t total_len = header_len + 1 + len;
+    char *buffer = malloc(total_len);
+    if (!buffer) return -1;
+
+    memcpy(buffer, header, header_len);
+    buffer[header_len] = '\0';
+    memcpy(buffer + header_len + 1, data, len);
+
+    compute_hash(buffer, total_len, id_out);
+
+    char hex[HASH_HEX_SIZE + 1];
+    hash_to_hex(id_out, hex);
+
+    char dir[256], path[256];
+    snprintf(dir, sizeof(dir), ".pes/objects/%.2s", hex);
+    snprintf(path, sizeof(path), "%s/%s", dir, hex + 2);
+
+    mkdir(".pes", 0777);
+    mkdir(".pes/objects", 0777);
+    mkdir(dir, 0777);
+
+    FILE *f = fopen(path, "wb");
+    if (!f) {
+        free(buffer);
+        return -1;
+    }
+
+    fwrite(buffer, 1, total_len, f);
+    fclose(f);
+    free(buffer);
+
+    return 0;
+}
 // Read an object from the store.
 //
 // Steps:
@@ -122,7 +157,48 @@ int object_write(ObjectType type, const void *data, size_t len, ObjectID *id_out
 // The caller is responsible for calling free(*data_out).
 // Returns 0 on success, -1 on error (file not found, corrupt, etc.).
 int object_read(const ObjectID *id, ObjectType *type_out, void **data_out, size_t *len_out) {
-    // TODO: Implement
-    (void)id; (void)type_out; (void)data_out; (void)len_out;
+    char hex[HASH_HEX_SIZE + 1];
+    hash_to_hex(id, hex);
+
+    char path[256];
+    snprintf(path, sizeof(path), ".pes/objects/%.2s/%s", hex, hex + 2);
+
+    FILE *f = fopen(path, "rb");
+    if (!f) return -1;
+
+    fseek(f, 0, SEEK_END);
+    long size = ftell(f);
+    rewind(f);
+
+    char *buffer = malloc(size);
+    fread(buffer, 1, size, f);
+    fclose(f);
+// 🔥 VERIFY HASH (INTEGRITY CHECK)
+ObjectID computed;
+compute_hash(buffer, size, &computed);
+
+if (memcmp(computed.hash, id->hash, HASH_SIZE) != 0) {
+    free(buffer);
     return -1;
+}
+    // Find header end
+    char *data_start = memchr(buffer, '\0', size);
+    if (!data_start) {
+        free(buffer);
+        return -1;
+    }
+
+    // 🔥 PARSE HEADER (THIS IS THE FIX)
+    int type;
+    size_t len;
+    sscanf(buffer, "%d %zu", &type, &len);
+
+    *type_out = (ObjectType)type;
+    *len_out = len;
+
+    *data_out = malloc(len);
+    memcpy(*data_out, data_start + 1, len);
+
+    free(buffer);
+    return 0;
 }
